@@ -1,0 +1,288 @@
+import random
+from dataclasses import dataclass
+from typing import List, Optional
+from enum import Enum
+
+
+class MessageType(Enum):
+    SENSOR_REPORT = "SENSOR_REPORT"
+    ALERT = "ALERT"
+    COMMAND = "COMMAND"
+    CONFIRMATION = "CONFIRMATION"
+    STATUS = "STATUS"
+
+
+@dataclass
+class Message:
+    sender: str
+    receiver: str
+    msg_type: MessageType
+    content: dict
+    timestamp: int = 0
+
+
+class MessageBus:
+    def __init__(self):
+        self._messages: List[Message] = []
+
+    def send(self, message: Message):
+        self._messages.append(message)
+
+    def get_messages_for(self, agent_name: str, tick: int) -> List[Message]:
+        return [m for m in self._messages if m.receiver == agent_name and m.timestamp == tick]
+
+    def clear(self):
+        self._messages = []
+
+
+class Agent:
+    def __init__(self, name: str, bus: MessageBus):
+        self.name = name
+        self.bus = bus
+
+    def perceive(self, environment: dict) -> dict:
+        raise NotImplementedError
+
+    def decide(self, perception: dict, inbox: List[Message]) -> Optional[Message]:
+        raise NotImplementedError
+
+    def act(self, decision: Optional[Message], tick: int):
+        if decision:
+            decision.timestamp = tick
+            self.bus.send(decision)
+
+    def run(self, environment: dict, tick: int):
+        inbox = self.bus.get_messages_for(self.name, tick)
+        perception = self.perceive(environment)
+        decision = self.decide(perception, inbox)
+        self.act(decision, tick)
+
+
+class SoilAgent(Agent):
+    def __init__(self, bus):
+        super().__init__("SoilAgent", bus)
+
+    def perceive(self, env):
+        return {
+            "moisture": env["soil_moisture"],
+            "ph": env["soil_ph"],
+            "nitrogen": env["nitrogen_ppm"],
+            "temperature": env["soil_temp"],
+        }
+
+    def decide(self, p, inbox):
+        m = p["moisture"]
+        if m < 25:
+            status = "CRITICAL"
+        elif m < 40:
+            status = "LOW"
+        else:
+            status = "NORMAL"
+
+        return Message(self.name, "CoordinatorAgent",
+                       MessageType.ALERT if status != "NORMAL" else MessageType.SENSOR_REPORT,
+                       {**p, "status": status})
+
+
+class WeatherAgent(Agent):
+    def __init__(self, bus):
+        super().__init__("WeatherAgent", bus)
+
+    def perceive(self, env):
+        return {
+            "temperature": env["air_temp"],
+            "humidity": env["humidity"],
+            "rain_forecast": env["rain_forecast_mm"],
+            "wind_speed": env["wind_kmh"],
+        }
+
+    def decide(self, p, inbox):
+        if p["temperature"] > 35 and p["rain_forecast"] == 0:
+            status = "HEAT_STRESS"
+        elif p["rain_forecast"] > 10:
+            status = "RAIN_INCOMING"
+        elif p["humidity"] < 30:
+            status = "DRY"
+        else:
+            status = "STABLE"
+
+        return Message(self.name, "CoordinatorAgent",
+                       MessageType.ALERT if status != "STABLE" else MessageType.SENSOR_REPORT,
+                       {**p, "status": status})
+
+
+class PestAgent(Agent):
+    def __init__(self, bus):
+        super().__init__("PestAgent", bus)
+
+    def perceive(self, env):
+        return {
+            "pest_detected": env["pest_detected"],
+            "pest_type": env.get("pest_type", "None"),
+            "zones_affected": env.get("zones_affected", []),
+        }
+
+    def decide(self, p, inbox):
+        if p["pest_detected"]:
+            return Message(self.name, "CoordinatorAgent", MessageType.ALERT, p)
+        return Message(self.name, "CoordinatorAgent", MessageType.STATUS, p)
+
+
+class IrrigationAgent(Agent):
+    def __init__(self, bus):
+        super().__init__("IrrigationAgent", bus)
+        self.total_water = 0
+        self.active = False
+
+    def perceive(self, env):
+        return {}
+
+    def decide(self, p, inbox):
+        for msg in inbox:
+            if msg.msg_type == MessageType.COMMAND:
+                if msg.content.get("action") == "IRRIGATE":
+                    zones = msg.content.get("zones", ["Zone-A"])
+                    liters = len(zones) * 60
+                    self.total_water += liters
+                    self.active = True
+                    return Message(self.name, "CoordinatorAgent", MessageType.CONFIRMATION,
+                                   {"action": "IRRIGATING", "liters": liters, "zones": zones})
+                elif msg.content.get("action") == "SUSPEND":
+                    self.active = False
+                    return Message(self.name, "CoordinatorAgent", MessageType.CONFIRMATION,
+                                   {"action": "SUSPENDED"})
+
+        return Message(self.name, "CoordinatorAgent", MessageType.STATUS,
+                       {"active": self.active, "total_water": self.total_water})
+
+
+class CoordinatorAgent(Agent):
+    def __init__(self, bus):
+        super().__init__("CoordinatorAgent", bus)
+        self.last_soil = {}
+        self.last_weather = {}
+        self.last_pest = {}
+        self.decisions = 0
+
+    def perceive(self, env):
+        return {}
+
+    def decide(self, p, inbox):
+        for msg in inbox:
+            if msg.sender == "SoilAgent":
+                self.last_soil = msg.content
+            elif msg.sender == "WeatherAgent":
+                self.last_weather = msg.content
+            elif msg.sender == "PestAgent":
+                self.last_pest = msg.content
+
+        if self.last_pest.get("pest_detected"):
+            self.decisions += 1
+            return Message(self.name, "IrrigationAgent", MessageType.COMMAND,
+                           {"action": "SUSPEND"})
+
+        if self.last_soil.get("status") in ("LOW", "CRITICAL") and self.last_weather.get("rain_forecast", 0) < 5:
+            self.decisions += 1
+            return Message(self.name, "IrrigationAgent", MessageType.COMMAND,
+                           {"action": "IRRIGATE", "zones": ["Zone-A"]})
+
+        if self.last_weather.get("rain_forecast", 0) >= 10:
+            self.decisions += 1
+            return Message(self.name, "IrrigationAgent", MessageType.COMMAND,
+                           {"action": "SUSPEND"})
+
+        return None
+
+    def run(self, env, tick):
+        inbox = self.bus.get_messages_for(self.name, tick)
+        decision = self.decide({}, inbox)
+        self.act(decision, tick)
+
+
+def make_environment(scenario):
+    base = {
+        "soil_moisture": random.randint(50, 70),
+        "soil_ph": round(random.uniform(6.2, 7.0), 1),
+        "nitrogen_ppm": random.randint(38, 55),
+        "soil_temp": round(random.uniform(20, 25), 1),
+        "air_temp": round(random.uniform(24, 30), 1),
+        "humidity": random.randint(50, 65),
+        "rain_forecast_mm": 0,
+        "wind_kmh": random.randint(8, 18),
+        "pest_detected": False,
+    }
+
+    if scenario == "drought":
+        base["soil_moisture"] = random.randint(10, 30)
+        base["air_temp"] = random.uniform(35, 40)
+        base["humidity"] = random.randint(15, 30)
+
+    elif scenario == "rain":
+        base["rain_forecast_mm"] = random.randint(15, 25)
+        base["humidity"] = random.randint(80, 95)
+
+    elif scenario == "pest":
+        base["pest_detected"] = True
+        base["pest_type"] = "Aphids"
+        base["zones_affected"] = ["Zone-B", "Zone-D"]
+
+    return base
+
+
+def run_scenario(name, bus, agents, coordinator):
+    bus.clear()
+    env = make_environment(name)
+
+    print(f"\n=== SCENARIO: {name.upper()} ===\n")
+
+    print("Tick 1:")
+    for a in agents:
+        if a.name != "IrrigationAgent":
+            print(f"{a.name} activated")
+            a.run(env, 1)
+
+    print("Coordinator activated")
+    coordinator.run(env, 1)
+
+    print("\nTick 2:")
+    for a in agents:
+        if a.name == "IrrigationAgent":
+            print(f"{a.name} activated")
+            a.run(env, 2)
+
+    print("\nMessages:")
+    for m in bus._messages:
+        print(f"{m.sender} -> {m.receiver} | {m.msg_type.value} | {m.content}")
+
+    print("\n=============================\n")
+
+
+def main():
+    bus = MessageBus()
+    soil = SoilAgent(bus)
+    weather = WeatherAgent(bus)
+    pest = PestAgent(bus)
+    irrigation = IrrigationAgent(bus)
+    coordinator = CoordinatorAgent(bus)
+
+    agents = [soil, weather, pest, irrigation]
+
+    while True:
+        choice = input("1-normal 2-drought 3-rain 4-pest 0-exit: ").strip()
+
+        if choice == "1":
+            run_scenario("normal", bus, agents, coordinator)
+        elif choice == "2":
+            run_scenario("drought", bus, agents, coordinator)
+        elif choice == "3":
+            run_scenario("rain", bus, agents, coordinator)
+        elif choice == "4":
+            run_scenario("pest", bus, agents, coordinator)
+        elif choice == "0":
+            break
+        else:
+            print("Invalid input")
+
+
+if __name__ == "__main__":
+    main()
